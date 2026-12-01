@@ -146,7 +146,6 @@ jobs:
     permissions:
       contents: write
       actions: read
-      id-token: write
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       RELEASE_VERSION: ${{ inputs.release-version }}
@@ -206,6 +205,56 @@ jobs:
         '
       env:
         GH_TOKEN: ${{ github.token }}
+    - name: Export signed release checkpoint
+      id: checkpoint
+      run: |
+        {
+          echo "version=$RELEASE_VERSION"
+          echo "checkpoint=$(git rev-parse HEAD)"
+          echo "release_commit=$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")"
+        } >> "$GITHUB_OUTPUT"
+    - name: Upload sanitized release logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: signing-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
+    outputs:
+      version: ${{ steps.checkpoint.outputs.version }}
+      checkpoint: ${{ steps.checkpoint.outputs.checkpoint }}
+      release_commit: ${{ steps.checkpoint.outputs.release_commit }}
+  package:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_BASE_COMMIT: ${{ github.sha }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+      publish_needed: ${{ steps.registry.outputs.publish_needed }}
+      name: ${{ steps.package.outputs.name }}
+      version: ${{ steps.package.outputs.version }}
+      dist_tag: ${{ steps.package.outputs.dist_tag }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.checkpoint }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify signed package source
+      run: |
+        python3 scripts/release/signing.py verify-release "$RELEASE_VERSION"
+        git checkout --detach "refs/tags/$RELEASE_VERSION"
     - name: Install Node.js
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
       with:
@@ -214,12 +263,8 @@ jobs:
         registry-url: https://registry.npmjs.org
     - name: Install npm
       run: npm install --global "npm@${NPM_VERSION}"
-    - name: Check out signed npm release
-      run: |
-        echo "RELEASE_PREPARED_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-        git checkout --detach "refs/tags/$RELEASE_VERSION"
     - name: Install dependencies
-      run: python3 scripts/release/capture.py install npm ci
+      run: npm ci
     - name: Set npm release metadata
       run: |-
         python3 - <<'PYTHON'
@@ -277,30 +322,114 @@ jobs:
         PACKAGE_NAME: ${{ steps.package.outputs.name }}
         PACKAGE_VERSION: ${{ steps.package.outputs.version }}
       run: node scripts/check-registry-state.mjs
-    - name: Publish exact release artifact
-      if: steps.registry.outputs.publish_needed == 'true'
-      shell: bash
+    - name: Upload smoke-tested tarball
+      id: upload
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: npm-release-${{ github.run_attempt }}
+        path: ${{ steps.pack.outputs.artifact }}
+        if-no-files-found: error
+        retention-days: 7
+  publish:
+    needs:
+    - release
+    - package
+    if: needs.package.outputs.publish_needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      EXPECTED_INTEGRITY: ${{ needs.package.outputs.integrity }}
+      DIST_TAG: ${{ needs.package.outputs.dist_tag }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.release_commit }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure publication logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Install npm without lifecycle scripts
+      run: npm install --global "npm@${NPM_VERSION}" --ignore-scripts
+    - name: Download smoke-tested tarball
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+      with:
+        artifact-ids: ${{ needs.package.outputs.artifact_id }}
+        path: ${{ runner.temp }}/npm-release
+        merge-multiple: true
+    - name: Verify tarball integrity and metadata
+      id: artifact
+      env:
+        ARTIFACT_DIR: ${{ runner.temp }}/npm-release
+      run: python3 scripts/release/artifact.py
+    - name: Publish verified tarball without lifecycle scripts
       env:
         NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        RELEASE_ARTIFACT: ${{ steps.artifact.outputs.artifact }}
+        ARTIFACT_DIR: ${{ runner.temp }}/npm-release
       run: |
-        # Variables expand in the child Bash process.
-        # shellcheck disable=SC2016
-        python3 scripts/release/capture.py npm-publish bash -euo pipefail -c 'if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+        if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
           unset NODE_AUTH_TOKEN
         fi
-        npm publish "${{ steps.pack.outputs.artifact }}" \
-          --access public \
-          --tag "${{ steps.package.outputs.dist_tag }}" \
-          --provenance
-        '
+        # Recheck bytes immediately before publication; never install package dependencies.
+        python3 scripts/release/artifact.py
+        python3 scripts/release/capture.py npm-publish npm publish "$RELEASE_ARTIFACT" --ignore-scripts --access public --tag "$DIST_TAG" --provenance
+    - name: Upload sanitized publication logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: npm-publication-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
+  registry:
+    needs:
+    - release
+    - package
+    - publish
+    if: always() && needs.package.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped'
+      && needs.package.outputs.publish_needed == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DIST_TAG: ${{ needs.package.outputs.dist_tag }}
+      LOCAL_INTEGRITY: ${{ needs.package.outputs.integrity }}
+      PACKAGE_NAME: ${{ needs.package.outputs.name }}
+      PACKAGE_VERSION: ${{ needs.package.outputs.version }}
+      PUBLISH_NEEDED: ${{ needs.package.outputs.publish_needed }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.release_commit }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Install npm
+      run: npm install --global "npm@${NPM_VERSION}"
+    - name: Install smoke-test dependencies
+      run: npm ci
     - name: Wait for registry and verify integrity
       shell: bash
-      env:
-        DIST_TAG: ${{ steps.package.outputs.dist_tag }}
-        LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
-        PACKAGE_NAME: ${{ steps.package.outputs.name }}
-        PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-        PUBLISH_NEEDED: ${{ steps.registry.outputs.publish_needed }}
       run: |
         for attempt in $(seq 1 12); do
           remote_integrity=$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" dist.integrity \
@@ -332,24 +461,49 @@ jobs:
         echo "Registry did not serve expected artifact state in time."
         exit 1
     - name: Test package from npm registry
-      run: npm run test:package -- "${{ steps.package.outputs.name }}@${{ steps.package.outputs.version }}"
-    - name: Restore verified development checkpoint
-      run: |
-        git checkout --detach "$RELEASE_PREPARED_COMMIT"
+      run: npm run test:package -- "$PACKAGE_NAME@$PACKAGE_VERSION"
+  finalize:
+    needs:
+    - release
+    - registry
+    if: always() && needs.release.result == 'success' && needs.registry.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_BASE_COMMIT: ${{ github.sha }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
+      RELEASE_RESUME_COMMIT: ${{ needs.release.outputs.checkpoint }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.checkpoint }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure release logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Recheck protected publication checkpoint
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check-publication
     - name: Publish verified release
       run: python3 scripts/release/capture.py publish python3 scripts/release/pipeline.py publish-release
       id: publication
       env:
         GH_TOKEN: ${{ github.token }}
     - name: Record release result
-      if: always() && (steps.prepare.outcome == 'success' || steps.verify.outcome == 'success')
+      if: always()
       env:
         RELEASE_PUBLICATION_OUTCOME: ${{ steps.publication.outcome }}
-      run: |
-        if [ -n "${RELEASE_PREPARED_COMMIT:-}" ]; then
-          git checkout --detach "$RELEASE_PREPARED_COMMIT"
-        fi
-        python3 scripts/release/capture.py summary python3 scripts/release/pipeline.py summary
+      run: python3 scripts/release/capture.py summary python3 scripts/release/pipeline.py summary
     - name: Upload sanitized release logs
       if: always()
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

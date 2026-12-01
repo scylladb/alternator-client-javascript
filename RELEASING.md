@@ -28,16 +28,27 @@ iteration commit. Only the preparation step receives the private key and
 passphrase. Public-only verification checks every new commit, the tag's signature,
 name and target, and the clean checkout before an atomic main/tag push.
 
-The protected runner then checks out the signed release tag, installs dependencies,
-builds and tests the exact npm tarball, and checks existing registry integrity and
-dist-tag policy. npm publishes that tarball with provenance, waits for matching
-registry integrity, and tests installation from npm. Stable versions use `latest`;
-prereleases use `next`. GitHub releases remain ordinary releases even when npm
-uses a prerelease version. Finally the runner restores the verified development
-checkpoint and explicitly creates the GitHub release with generated notes.
-Dependency/build commands run without signing credentials. Native npm packaging
-still executes dependency tooling on the protected runner; no validation artifacts
-or caches are imported. Signing keyrings and agents are isolated and removed.
+A separate runner with read-only repository access checks out the verified signed
+release, installs dependencies, builds and tests the exact npm tarball, and checks
+registry integrity and dist-tag policy. This job has no release environment,
+signing secrets, repository write access, or npm OIDC identity. It uploads only
+the smoke-tested tarball and exports its SHA512 integrity and immutable artifact ID.
+
+Only an unpublished candidate enables the protected npm publication job. This job
+alone receives `id-token: write`; it downloads the exact artifact ID and verifies
+its SHA512 digest and package name/version before publication. It installs no
+package dependencies and uses `--ignore-scripts` both when installing the pinned
+npm CLI and when publishing the verified tarball with provenance. The bootstrap
+npm token, when needed, is limited to the publication step.
+
+A further read-only runner waits for matching registry integrity and tests
+installation from npm without publication credentials or OIDC. Stable versions
+use `latest`; prereleases use `next`. GitHub releases remain ordinary releases
+even when npm uses a prerelease version. Only successful registry verification
+permits the final protected job to recheck the signed publication checkpoint and
+create the GitHub release with generated notes. Signing, npm publication, and
+GitHub finalization may each require environment approval. Temporary signing
+keyrings and agents are isolated and removed before package building begins.
 
 ## One-time repository setup
 
@@ -47,8 +58,7 @@ workflow files does not change them:
 - Create the `release` environment, disable administrator bypass, and allow only
   the `main` branch through a single custom deployment branch policy. Required
   reviewers may follow the team's approval policy. The code checks bypass and
-  branch policy but does not enforce reviewer identity
-  or self-review settings.
+  branch policy but does not enforce reviewer identity or self-review settings.
 - Set repository Actions variables `GPG_PUBLIC_KEY` (armored public certificate),
   `GPG_PRIMARY_FINGERPRINT`, and `GPG_SIGNING_FINGERPRINT` (uppercase 40-character
   fingerprints). Use a dedicated JavaScript release identity with an offline
@@ -60,8 +70,9 @@ workflow files does not change them:
   closed if public trust or environment policy is missing or unreadable.
 - Allow the workflow token to push signed release commits directly to `main` and
   create immutable `v*` tags under existing branch/tag rules. Default Actions
-  permissions remain read-only; only the protected job gets contents write and
-  npm OIDC access. Never allow force pushes or tag replacement for recovery.
+  permissions remain read-only. Only signing/finalization jobs get contents write;
+  only the dedicated publication job gets npm OIDC access. Never allow force
+  pushes or tag replacement for recovery.
 - Configure npm trusted publishing for `scylladb/alternator-client-javascript`,
   workflow `release.yml`, **environment `release`**, and direct `npm publish`.
   If bootstrapping requires a short-lived granular npm token, store `NPM_TOKEN`

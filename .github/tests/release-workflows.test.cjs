@@ -51,3 +51,60 @@ test('published checkpoints bypass candidate checks that require unpublished ref
     assert.equal(job.steps.find(step => step.name === name).if, "env.RELEASE_RESUME_COMMIT == ''", name);
   }
 });
+
+test('dependency execution has no signing, repository write, or npm publishing identity', () => {
+  const {jobs} = load('release.yml');
+  for (const name of ['validation', 'package', 'registry']) {
+    assert.equal(jobs[name].permissions.contents, 'read', name);
+    assert.equal(jobs[name].permissions['id-token'], undefined, name);
+    assert.equal(jobs[name].environment, undefined, name);
+    assert.equal(JSON.stringify(jobs[name]).includes('secrets.'), false, name);
+  }
+  assert.equal(jobs.release.permissions['id-token'], undefined);
+  assert.equal(jobs.finalize.permissions['id-token'], undefined);
+  for (const name of ['release', 'finalize']) {
+    for (const step of jobs[name].steps) assert.doesNotMatch(step.run ?? '', /\bnpm\b/, name);
+  }
+  const enabled = Object.entries(jobs).filter(([, job]) => job.permissions?.['id-token'] === 'write');
+  assert.deepEqual(enabled.map(([name]) => name), ['publish']);
+  assert.equal(jobs.publish.if, "needs.package.outputs.publish_needed == 'true'");
+  assert.deepEqual(jobs.publish.needs, ['release', 'package']);
+  for (const step of jobs.publish.steps) {
+    assert.doesNotMatch(step.run ?? '', /\bnpm (?:ci|pack|run|test)\b/);
+    for (const command of (step.run ?? '').split('\n').filter(line => /\bnpm (?:install|publish)\b/.test(line))) {
+      assert.match(command, /--ignore-scripts/);
+    }
+  }
+  const download = jobs.publish.steps.find(step => step.name === 'Download smoke-tested tarball');
+  assert.equal(download.with['artifact-ids'], '${{ needs.package.outputs.artifact_id }}');
+  assert.equal(jobs.publish.env.EXPECTED_INTEGRITY, '${{ needs.package.outputs.integrity }}');
+  const steps = jobs.publish.steps.map(step => step.name);
+  assert.ok(steps.indexOf('Verify tarball integrity and metadata') < steps.indexOf('Publish verified tarball without lifecycle scripts'));
+  assert.match(jobs.registry.if, /needs.publish.result == 'skipped'.*needs.package.outputs.publish_needed == 'false'/);
+  assert.match(jobs.finalize.if, /needs.registry.result == 'success'/);
+});
+
+test('retry completion permits matching published packages and blocks failed publication', () => {
+  const {jobs} = load('release.yml');
+  const registry = new Function('needs', 'always', `return (${jobs.registry.if});`);
+  const finalize = new Function('needs', 'always', `return (${jobs.finalize.if});`);
+  for (const publish of ['success', 'skipped', 'failure', 'cancelled']) {
+    for (const needed of ['true', 'false']) {
+      for (const packaged of ['success', 'failure', 'cancelled', 'skipped']) {
+        const result = registry({package: {result: packaged, outputs: {publish_needed: needed}},
+          publish: {result: publish}}, () => true);
+        assert.equal(result, packaged === 'success' &&
+          (publish === 'success' || (publish === 'skipped' && needed === 'false')));
+      }
+    }
+  }
+  for (const release of ['success', 'failure', 'cancelled', 'skipped']) {
+    for (const registry of ['success', 'failure', 'cancelled', 'skipped']) {
+      assert.equal(finalize({release: {result: release}, registry: {result: registry}}, () => true),
+        release === 'success' && registry === 'success');
+    }
+  }
+  assert.equal(jobs.finalize.env.RELEASE_RESUME_COMMIT, '${{ needs.release.outputs.checkpoint }}');
+  assert.match(jobs.finalize.steps.find(step => step.name === 'Recheck protected publication checkpoint').run,
+    /pipeline.py check-publication/);
+});
