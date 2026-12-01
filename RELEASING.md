@@ -1,143 +1,112 @@
 # Releasing
 
-This runbook is for maintainers publishing
-`@scylladb/alternator-client`. Releases are built, tested, and published by the
-`Release package` GitHub Actions workflow. Manual workflow runs are validation
-only; only a protected `v*` tag can publish.
+The **Release** and **Release dry run** workflows on `main` accept only
+`release-version`:
+
+```sh
+gh workflow run release-dry-run.yml --ref main -f release-version=v1.1.0
+gh workflow run release.yml --ref main -f release-version=v1.1.0
+```
+
+Leave the input empty to increment the highest stable root tag's patch version.
+For a repository with no stable root tag yet, supply the first version explicitly.
+Input and Git tags use `vX.Y.Z`; npm manifests use `X.Y.Z`. Prerelease suffixes
+are accepted. An empty input does not reserve the previewed version: use an
+explicit version to release the exact preview. Release and preview share one
+repository concurrency group. Tag pushes no longer trigger publication.
+
+The dry run has read-only access, no environment, signing secrets, or npm token.
+It checks the dispatched source and remote refs, runs release-tooling and normal
+build/lint/unit/package/audit/integration gates on an unsigned manifest
+preview without commits, tags, pushes, or registry/GitHub publication.
+
+An actual release first validates on a separate runner with read-only access.
+Only successful validation permits the `release` environment job. That job repeats
+remote-state and environment checks, edits the package and lockfile versions,
+signs a release commit and annotated tag, then signs the next patch's `-dev.0`
+iteration commit. Only the preparation step receives the private key and
+passphrase. Public-only verification checks every new commit, the tag's signature,
+name and target, and the clean checkout before an atomic main/tag push.
+
+The protected runner then checks out the signed release tag, installs dependencies,
+builds and tests the exact npm tarball, and checks existing registry integrity and
+dist-tag policy. npm publishes that tarball with provenance, waits for matching
+registry integrity, and tests installation from npm. Stable versions use `latest`;
+prereleases use `next`. GitHub releases remain ordinary releases even when npm
+uses a prerelease version. Finally the runner restores the verified development
+checkpoint and explicitly creates the GitHub release with generated notes.
+Dependency/build commands run without signing credentials. Native npm packaging
+still executes dependency tooling on the protected runner; no validation artifacts
+or caches are imported. Signing keyrings and agents are isolated and removed.
 
 ## One-time repository setup
 
-Before the first release, verify these controls:
+These settings and credentials must be provisioned by maintainers; adding the
+workflow files does not change them:
 
-- `main` requires pull requests, successful Node.js 22 and 24 CI checks, and
-  resolved review conversations; force pushes and deletion are blocked.
-- `v*` tags can be created only by the designated maintainers and cannot be
-  updated or deleted outside documented administrator recovery.
-- Default GitHub Actions permissions are read-only. The release job alone has
-  `contents: write` and `id-token: write`.
-- GitHub private vulnerability reporting is enabled for the repository.
+- Create the `release` environment, disable administrator bypass, and allow only
+  the `main` branch through a single custom deployment branch policy. Required
+  reviewers may follow the team's approval policy. The code checks bypass and
+  branch policy but does not enforce reviewer identity
+  or self-review settings.
+- Set repository Actions variables `GPG_PUBLIC_KEY` (armored public certificate),
+  `GPG_PRIMARY_FINGERPRINT`, and `GPG_SIGNING_FINGERPRINT` (uppercase 40-character
+  fingerprints). Use a dedicated JavaScript release identity with an offline
+  certification primary and exactly one protected signing subkey. Register its
+  public certificate with the publisher GitHub account for verified signatures.
+- Set environment secrets `GPG_PRIVATE_KEY` (protected signing-subkey-only export;
+  no primary secret) and `GPG_PASSPHRASE`. Public-certificate fingerprints must
+  exactly match the configured primary and signing fingerprints. Validation fails
+  closed if public trust or environment policy is missing or unreadable.
+- Allow the workflow token to push signed release commits directly to `main` and
+  create immutable `v*` tags under existing branch/tag rules. Default Actions
+  permissions remain read-only; only the protected job gets contents write and
+  npm OIDC access. Never allow force pushes or tag replacement for recovery.
+- Configure npm trusted publishing for `scylladb/alternator-client-javascript`,
+  workflow `release.yml`, **environment `release`**, and direct `npm publish`.
+  If bootstrapping requires a short-lived granular npm token, store `NPM_TOKEN`
+  in the release environment; revoke and delete it after trusted publishing works.
+  An existing trusted publisher with no environment restriction must be updated.
 
-The initial npm publication needs a one-day granular npm access token with
-read/write access to the `@scylladb` scope and bypass-2FA enabled. Store it as the
-repository Actions secret `NPM_TOKEN`. Do not use a long-lived automation token.
-
-After the first publication:
-
-1. Configure an npm trusted publisher for repository
-   `scylladb/alternator-client-javascript` and workflow file `release.yml`, with
-   no GitHub Environment restriction. In **Allowed actions**, enable direct
-   publishing with `npm publish`; staged publishing alone is insufficient for
-   this workflow.
-2. Require trusted publishing for the package so traditional access tokens
-   cannot publish.
-3. Delete the `NPM_TOKEN` repository secret from GitHub and revoke the temporary
-   token on npm.
-
-The workflow uses npm 11.19.1. When `NPM_TOKEN` is absent, publication uses
-GitHub's OpenID Connect identity and npm trusted publishing.
-
-## Prepare the release
-
-All intended release changes must be merged before selecting the release
-commit. Choose the release version (for example, `1.0.0`) and use it wherever
-`<version>` appears below. Prepare the version and release notes through a
-normal pull request:
-
-1. Set `version` to `<version>` in both `package.json` and `package-lock.json`.
-2. Complete `CHANGELOG.md` and `release-notes/v<version>.md`.
-3. Verify the documented Node.js and ScyllaDB compatibility statements.
-4. Run the complete local gate from a clean checkout:
-
-   ```sh
-   npm ci
-   npm run verify
-   make test-all
-   ```
-
-5. Merge the release-readiness pull request after all required checks pass.
-
-Do not publish from a workstation and do not create a GitHub Release manually.
-The publish job creates one release artifact, tests that exact tarball,
-publishes it to npm, verifies the registry artifact, and only then creates the
-GitHub Release.
-
-## Validate and tag
-
-Fetch the final protected branch and record its exact commit:
-
-```sh
-git fetch origin main --tags
-release_sha=$(git rev-parse origin/main)
-release_version=1.0.0 # Replace for each release.
-release_tag="v${release_version}"
-git show --stat "$release_sha"
-```
-
-Keep these variables in the same shell through tag creation.
-
-From the Actions UI, run `Release package` on `main` using
-`workflow_dispatch`. The manual run performs the release gates but cannot
-publish. It also checks the candidate artifact against the existing npm version
-and selected dist-tag. Confirm the run for `release_sha` succeeds; if `main`
-moves during the run, validate the newer commit or tag the exact commit already
-validated.
-
-Create a signed annotated tag for the validated commit and push only that tag:
-
-```sh
-git tag -s "$release_tag" "$release_sha" -m "@scylladb/alternator-client ${release_tag}"
-git push origin "refs/tags/${release_tag}"
-```
-
-The tag-triggered workflow rejects the release unless all of these invariants
-hold:
-
-- the tag is exactly `v${package.version}`;
-- the tagged commit is contained in `origin/main`;
-- `release-notes/v<version>.md` exists;
-- if the npm version is unpublished, publishing it creates or advances the npm
-  dist-tag selected for the release;
-- the npm version is unpublished, or its registry integrity matches the exact
-  local tarball.
-
-For a stable version, publication uses the npm `latest` dist-tag. A SemVer
-prerelease uses `next`.
-
-## Verify publication
-
-Watch the tag-triggered `Release package` workflow through completion. It must:
-
-1. pass type, lint, unit, package, audit, and integration gates;
-2. remove old build output, create the release artifact once, and test that exact
-   tarball;
-3. publish that tarball to npm with provenance;
-4. wait until npm reports matching artifact integrity;
-5. install the exact registry version and repeat the package smoke test;
-6. create the GitHub Release from `release-notes/v<version>.md`.
-
-After the workflow succeeds, verify the public state:
-
-```sh
-release_version=1.0.0 # Use the version selected above.
-npm view "@scylladb/alternator-client@${release_version}" version dist.integrity dist-tags --json
-```
-
-Confirm npm displays the README, Apache-2.0 license, provenance, and the expected
-`latest` or `next` dist-tag. Confirm the `v<version>` GitHub Release exists and
-points to the validated commit.
+Public signing trust is kept in repository variables so a dedicated JavaScript
+certificate can be provisioned independently. Review changes to those variables
+with the same care as release secrets; changes affect accepted signing identity.
+No real release or credentials are needed to run local tooling tests.
 
 ## Recovery
 
-If a failure happens before npm accepts the package, first confirm that npm has
-no published version and no GitHub Release was created. An administrator may
-then delete the failed protected tag using break-glass access. Fix the cause on
-`main`, repeat validation, and recreate the tag on the newly validated commit.
+Use **Re-run failed jobs** (or **Re-run all jobs**) on the original Actions run.
+Before refs are published, preparation restarts only if remote `main` still matches
+the dispatch and the version tag is absent. After the atomic push, the run restores
+its original version from signed `Release-Run` checkpoints, verifies signatures,
+original baseline, and exact remote tag object, and skips signing and pushing.
+Recovery fails if the development checkpoint was removed from remote `main`.
+Later main commits and later releases do not prevent recovery.
 
-If npm accepted the package, never move the tag, delete the release to reuse the
-version, or publish a different artifact as the release version. Rerun the tag
-workflow. A rerun detects matching registry integrity, skips npm publication,
-repeats registry verification, and creates the GitHub Release if it is missing.
+The exact signed tag is repacked. An npm version with matching integrity skips
+publication and preserves existing dist-tags; conflicting integrity fails visibly.
+A matching GitHub release preserves its notes and assets; conflicting metadata
+fails. Never delete or move tags, force-push main, or reuse an npm version. A new
+dispatch cannot resume another run. Runs started before this workflow landed keep
+their old workflow and require separate manual investigation.
 
-If npm contains the release version with different integrity, stop the release.
-Investigate the discrepancy and prepare a new patch version; npm versions are
-immutable.
+Sanitized stage logs upload on failure. Raw private key/passphrase and token
+representations are redacted before output or disk writes. Logs are bounded in
+memory; overflow or cancellation fails instead of writing incomplete raw output.
+Run summaries identify the baseline and prepared development commit.
+
+## Tests
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/release -p 'test_*.py'
+npm ci --ignore-scripts --prefix .github
+node --test .github/tests/*.test.cjs
+npm ci
+npm run verify
+make test-all
+```
+
+Tooling tests use disposable GnuPG keys and local Git history, never production
+keys or publication. Integration tests need CCM and a ScyllaDB instance. After
+merge and setup, run the credential-free Actions preview before the first approved
+release; local tests cannot prove live environment approval or registry permission.
