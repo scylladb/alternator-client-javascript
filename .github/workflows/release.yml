@@ -1,424 +1,513 @@
-name: Release package
-
-on:
+name: Release
+'on':
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
-
+    inputs:
+      release-version:
+        description: Version to release, e.g. v1.1.0; leave empty for the next patch
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
-
 concurrency:
-  group: release-${{ github.ref }}
+  group: repository-release
   cancel-in-progress: false
-
 env:
   IS_CICD: 1
   NPM_VERSION: 11.19.1
   NPM_REGISTRY: https://registry.npmjs.org
   SCYLLA_CCM_DIAGNOSTICS_DIR: .ccm-diagnostics
   SCYLLA_VERSION: release:2025.2.5
-
 jobs:
-  preflight:
-    name: Validate release candidate
-    if: github.event_name == 'workflow_dispatch'
+  validation:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ inputs.release-version }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
+    - name: Checkout validation source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure validation logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Select release version
+      run: python3 scripts/release/capture.py version python3 scripts/release/pipeline.py select-version
+    - name: Validate pipeline and release target
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check
+    - name: Test release tooling
+      run: python3 scripts/release/capture.py tool-tests python3 -m unittest discover -s scripts/release -p "test_*.py"
+    - name: Prepare unsigned validation candidate
+      run: python3 scripts/release/capture.py prepare python3 scripts/release/pipeline.py preview
+      if: env.RELEASE_RESUME_COMMIT == ''
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Set up uv
+      uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc
+    - name: Install npm
+      run: npm install --global "npm@${NPM_VERSION}"
+    - name: Install dependencies
+      run: python3 scripts/release/capture.py install npm ci
+    - name: Build, lint, and test
+      run: python3 scripts/release/capture.py validation npm run verify
+    - name: Set npm release metadata
+      run: |-
+        python3 - <<'PYTHON'
+        import json, os
+        from pathlib import Path
+        p = json.loads(Path('package.json').read_text())
+        v = os.environ['RELEASE_VERSION'][1:]
+        if p['name'] != '@scylladb/alternator-client' or p['version'] != v:
+            raise SystemExit('Signed npm metadata does not match the release')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f"name={p['name']}\nversion={v}\ndist_tag={'next' if '-' in v else 'latest'}\n")
+        PYTHON
+      id: package
+      if: env.RELEASE_RESUME_COMMIT == ''
+    - name: Pack release artifact
+      id: pack
+      shell: bash
+      run: |
+        artifact_dir="${RUNNER_TEMP}/alternator-client-package"
+        mkdir -p "$artifact_dir"
+        rm -rf dist
+        npm pack --silent --pack-destination "$artifact_dir"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
+        ARTIFACT_DIR="$artifact_dir" node --input-type=module <<'JS'
+        import { createHash } from "node:crypto";
+        import { appendFileSync, readFileSync, readdirSync } from "node:fs";
+        import { basename, dirname, resolve } from "node:path";
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
+        const artifactDirectory = resolve(process.env.ARTIFACT_DIR);
+        const filenames = readdirSync(artifactDirectory).filter((name) => name.endsWith(".tgz"));
+        if (filenames.length !== 1) {
+          throw new Error("npm pack did not return exactly one artifact");
+        }
 
-      - name: Validate release metadata
-        id: package
-        shell: bash
-        run: |
-          package_name=$(node -p "require('./package.json').name")
-          package_version=$(node -p "require('./package.json').version")
+        const [filename] = filenames;
+        if (basename(filename) !== filename) {
+          throw new Error("npm pack returned an unsafe artifact filename");
+        }
 
-          if [[ "$package_name" != "@scylladb/alternator-client" ]]; then
-            echo "Unexpected package name: $package_name"
-            exit 1
-          fi
+        const artifact = resolve(artifactDirectory, filename);
+        if (dirname(artifact) !== artifactDirectory) {
+          throw new Error("npm pack artifact was not created in expected directory");
+        }
+        const integrity = `sha512-${createHash("sha512").update(readFileSync(artifact)).digest("base64")}`;
 
-          if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $package_version"
-            exit 1
-          fi
-
-          release_tag="v${package_version}"
-          release_notes="release-notes/${release_tag}.md"
-          if [[ ! -s "$release_notes" ]]; then
-            echo "Missing or empty release notes: $release_notes"
-            exit 1
-          fi
-
-          if [[ "$package_version" == *-* ]]; then
-            dist_tag=next
-          else
-            dist_tag=latest
-          fi
-
-          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
-            echo "Selected commit is not contained in origin/main."
-            exit 1
-          fi
-
-          echo "name=$package_name" >> "$GITHUB_OUTPUT"
-          echo "version=$package_version" >> "$GITHUB_OUTPUT"
-          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
-
-      - name: Set up npm
-        run: npm install --global "npm@${NPM_VERSION}"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify package
-        run: npm run verify
-
-      - name: Pack release candidate
-        id: pack
-        shell: bash
-        run: |
-          artifact_dir="${RUNNER_TEMP}/alternator-client-preflight-package"
-          mkdir -p "$artifact_dir"
-          rm -rf dist
-          npm pack --silent --pack-destination "$artifact_dir"
-
-          ARTIFACT_DIR="$artifact_dir" node --input-type=module <<'JS'
-          import { createHash } from "node:crypto";
-          import { appendFileSync, readFileSync, readdirSync } from "node:fs";
-          import { basename, dirname, resolve } from "node:path";
-
-          const artifactDirectory = resolve(process.env.ARTIFACT_DIR);
-          const filenames = readdirSync(artifactDirectory).filter((name) => name.endsWith(".tgz"));
-          if (filenames.length !== 1) {
-            throw new Error("npm pack did not return exactly one artifact");
-          }
-
-          const [filename] = filenames;
-          if (basename(filename) !== filename) {
-            throw new Error("npm pack returned an unsafe artifact filename");
-          }
-
-          const artifact = resolve(artifactDirectory, filename);
-          if (dirname(artifact) !== artifactDirectory) {
-            throw new Error("npm pack artifact was not created in expected directory");
-          }
-          const integrity = `sha512-${createHash("sha512").update(readFileSync(artifact)).digest("base64")}`;
-
-          appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
-          JS
-
-      - name: Test exact release candidate
-        run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
-
-      - name: Check registry release policy
-        id: registry
-        shell: bash
-        env:
-          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
-          LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
-          PACKAGE_NAME: ${{ steps.package.outputs.name }}
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-        run: node scripts/check-registry-state.mjs
-
-      - name: Cache Scylla relocatable package
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.ccm/scylla-repository
-          key: scylla-ccm-relocatable-${{ runner.os }}-${{ runner.arch }}-release-2025.2.5
-
-      - name: Run integration tests
-        timeout-minutes: 60
-        run: make test-all
-
-      - name: Upload CCM diagnostics
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: always()
-        with:
-          name: ccm-diagnostics-release-preflight
-          path: .ccm-diagnostics/**
-          if-no-files-found: ignore
-          include-hidden-files: true
-
-  publish:
-    name: Publish npm package
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
+        JS
+      if: env.RELEASE_RESUME_COMMIT == ''
+    - name: Test exact release artifact
+      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+      if: env.RELEASE_RESUME_COMMIT == ''
+    - name: Check registry release policy
+      id: registry
+      shell: bash
+      env:
+        DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+        LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        PACKAGE_NAME: ${{ steps.package.outputs.name }}
+        PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+      run: node scripts/check-registry-state.mjs
+      if: env.RELEASE_RESUME_COMMIT == ''
+    - name: Run integration tests
+      run: python3 scripts/release/capture.py integration make test-all
+      timeout-minutes: 60
+    - name: Upload sanitized validation logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: validation-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
+  release:
+    needs: validation
+    if: github.ref == 'refs/heads/main' && needs.validation.result == 'success'
     runs-on: ubuntu-latest
-    concurrency:
-      group: npm-publish-${{ github.repository }}
-      cancel-in-progress: false
-      queue: max
+    timeout-minutes: 90
+    environment: release
     permissions:
       contents: write
-      id-token: write
-
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ inputs.release-version }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
-
-      - name: Validate release tag and metadata
-        id: package
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          package_name=$(node -p "require('./package.json').name")
-          package_version=$(node -p "require('./package.json').version")
-
-          if [[ "$package_name" != "@scylladb/alternator-client" ]]; then
-            echo "Unexpected package name: $package_name"
-            exit 1
+    - name: Checkout release source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure release logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Select release version
+      run: python3 scripts/release/capture.py version python3 scripts/release/pipeline.py select-version
+    - name: Validate pipeline and release target
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Variables in the script are expanded by the child Bash process.
+        # shellcheck disable=SC2016
+        python3 scripts/release/capture.py target bash -euo pipefail -c '
+          python3 scripts/release/pipeline.py check
+          echo "RELEASE_BASE_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+          if [ -n "${RELEASE_RESUME_COMMIT:-}" ]; then
+            git checkout --detach "$RELEASE_RESUME_COMMIT"
           fi
-
-          if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version: $package_version"
-            exit 1
+        '
+    - name: Prepare signed release
+      id: prepare
+      if: env.RELEASE_RESUME_COMMIT == ''
+      env:
+        RELEASE_GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        RELEASE_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      run: python3 scripts/release/capture.py prepare python3 scripts/release/pipeline.py prepare
+    - name: Verify prepared history with public key only
+      id: verify
+      run: |
+        # Variables in the script are expanded by the child Bash process.
+        # shellcheck disable=SC2016
+        python3 scripts/release/capture.py verify bash -euo pipefail -c '
+          python3 scripts/release/signing.py verify-release "$RELEASE_VERSION"
+          status=$(git status --porcelain)
+          test -z "$status"
+        '
+    - name: Push verified release refs
+      run: |
+        # Variables expand in the child Bash process.
+        # shellcheck disable=SC2016
+        python3 scripts/release/capture.py push bash -euo pipefail -c '
+          python3 scripts/release/pipeline.py check-publication
+          if [ -z "${RELEASE_RESUME_COMMIT:-}" ]; then
+            python3 scripts/release/pipeline.py push
           fi
+        '
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Export signed release checkpoint
+      id: checkpoint
+      run: |
+        {
+          echo "version=$RELEASE_VERSION"
+          echo "checkpoint=$(git rev-parse HEAD)"
+          echo "release_commit=$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")"
+        } >> "$GITHUB_OUTPUT"
+    - name: Upload sanitized release logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: signing-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
+    outputs:
+      version: ${{ steps.checkpoint.outputs.version }}
+      checkpoint: ${{ steps.checkpoint.outputs.checkpoint }}
+      release_commit: ${{ steps.checkpoint.outputs.release_commit }}
+  package:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_BASE_COMMIT: ${{ github.sha }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+      publish_needed: ${{ steps.registry.outputs.publish_needed }}
+      name: ${{ steps.package.outputs.name }}
+      version: ${{ steps.package.outputs.version }}
+      dist_tag: ${{ steps.package.outputs.dist_tag }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.checkpoint }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify signed package source
+      run: |
+        python3 scripts/release/signing.py verify-release "$RELEASE_VERSION"
+        git checkout --detach "refs/tags/$RELEASE_VERSION"
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Install npm
+      run: npm install --global "npm@${NPM_VERSION}"
+    - name: Install dependencies
+      run: npm ci
+    - name: Set npm release metadata
+      run: |-
+        python3 - <<'PYTHON'
+        import json, os
+        from pathlib import Path
+        p = json.loads(Path('package.json').read_text())
+        v = os.environ['RELEASE_VERSION'][1:]
+        if p['name'] != '@scylladb/alternator-client' or p['version'] != v:
+            raise SystemExit('Signed npm metadata does not match the release')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f"name={p['name']}\nversion={v}\ndist_tag={'next' if '-' in v else 'latest'}\n")
+        PYTHON
+      id: package
+    - name: Pack release artifact
+      id: pack
+      shell: bash
+      run: |
+        artifact_dir="${RUNNER_TEMP}/alternator-client-package"
+        mkdir -p "$artifact_dir"
+        rm -rf dist
+        npm pack --silent --pack-destination "$artifact_dir"
 
-          expected_tag="v${package_version}"
-          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match package version $package_version."
-            exit 1
-          fi
+        ARTIFACT_DIR="$artifact_dir" node --input-type=module <<'JS'
+        import { createHash } from "node:crypto";
+        import { appendFileSync, readFileSync, readdirSync } from "node:fs";
+        import { basename, dirname, resolve } from "node:path";
 
-          release_notes="release-notes/${expected_tag}.md"
-          if [[ ! -s "$release_notes" ]]; then
-            echo "Missing or empty release notes: $release_notes"
-            exit 1
-          fi
+        const artifactDirectory = resolve(process.env.ARTIFACT_DIR);
+        const filenames = readdirSync(artifactDirectory).filter((name) => name.endsWith(".tgz"));
+        if (filenames.length !== 1) {
+          throw new Error("npm pack did not return exactly one artifact");
+        }
 
-          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-          tagged_commit=$(git rev-parse "${GITHUB_REF}^{commit}")
-          if ! git merge-base --is-ancestor "$tagged_commit" refs/remotes/origin/main; then
-            echo "Tagged commit $tagged_commit is not contained in origin/main."
-            exit 1
-          fi
+        const [filename] = filenames;
+        if (basename(filename) !== filename) {
+          throw new Error("npm pack returned an unsafe artifact filename");
+        }
 
-          tag_object=$(git rev-parse "$GITHUB_REF")
-          if [[ "$(git cat-file -t "$tag_object")" != "tag" ]]; then
-            echo "Release tag $GITHUB_REF_NAME must be an annotated tag."
-            exit 1
-          fi
+        const artifact = resolve(artifactDirectory, filename);
+        if (dirname(artifact) !== artifactDirectory) {
+          throw new Error("npm pack artifact was not created in expected directory");
+        }
+        const integrity = `sha512-${createHash("sha512").update(readFileSync(artifact)).digest("base64")}`;
 
-          tag_verified=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" --jq '.verification.verified')
-          if [[ "$tag_verified" != "true" ]]; then
-            echo "Release tag $GITHUB_REF_NAME must have a signature verified by GitHub."
-            exit 1
-          fi
+        appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
+        JS
+    - name: Test exact release artifact
+      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+    - name: Check registry release policy
+      id: registry
+      shell: bash
+      env:
+        DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+        LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        PACKAGE_NAME: ${{ steps.package.outputs.name }}
+        PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+      run: node scripts/check-registry-state.mjs
+    - name: Upload smoke-tested tarball
+      id: upload
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: npm-release-${{ github.run_attempt }}
+        path: ${{ steps.pack.outputs.artifact }}
+        if-no-files-found: error
+        retention-days: 7
+  publish:
+    needs:
+    - release
+    - package
+    if: needs.package.outputs.publish_needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      EXPECTED_INTEGRITY: ${{ needs.package.outputs.integrity }}
+      DIST_TAG: ${{ needs.package.outputs.dist_tag }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.release_commit }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure publication logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Install npm without lifecycle scripts
+      run: npm install --global "npm@${NPM_VERSION}" --ignore-scripts
+    - name: Download smoke-tested tarball
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+      with:
+        artifact-ids: ${{ needs.package.outputs.artifact_id }}
+        path: ${{ runner.temp }}/npm-release
+        merge-multiple: true
+    - name: Verify tarball integrity and metadata
+      id: artifact
+      env:
+        ARTIFACT_DIR: ${{ runner.temp }}/npm-release
+      run: python3 scripts/release/artifact.py
+    - name: Publish verified tarball without lifecycle scripts
+      env:
+        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        RELEASE_ARTIFACT: ${{ steps.artifact.outputs.artifact }}
+        ARTIFACT_DIR: ${{ runner.temp }}/npm-release
+      run: |
+        if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+          unset NODE_AUTH_TOKEN
+        fi
+        # Recheck bytes immediately before publication; never install package dependencies.
+        python3 scripts/release/artifact.py
+        python3 scripts/release/capture.py npm-publish npm publish "$RELEASE_ARTIFACT" --ignore-scripts --access public --tag "$DIST_TAG" --provenance
+    - name: Upload sanitized publication logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: npm-publication-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
+  registry:
+    needs:
+    - release
+    - package
+    - publish
+    if: always() && needs.package.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped'
+      && needs.package.outputs.publish_needed == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DIST_TAG: ${{ needs.package.outputs.dist_tag }}
+      LOCAL_INTEGRITY: ${{ needs.package.outputs.integrity }}
+      PACKAGE_NAME: ${{ needs.package.outputs.name }}
+      PACKAGE_VERSION: ${{ needs.package.outputs.version }}
+      PUBLISH_NEEDED: ${{ needs.package.outputs.publish_needed }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.release_commit }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Install npm
+      run: npm install --global "npm@${NPM_VERSION}"
+    - name: Install smoke-test dependencies
+      run: npm ci
+    - name: Wait for registry and verify integrity
+      shell: bash
+      run: |
+        for attempt in $(seq 1 12); do
+          remote_integrity=$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" dist.integrity \
+            --registry "$NPM_REGISTRY" 2>/dev/null || true)
 
-          if [[ "$package_version" == *-* ]]; then
-            dist_tag=next
-          else
-            dist_tag=latest
-          fi
+          if [[ "$remote_integrity" == "$LOCAL_INTEGRITY" ]]; then
+            if [[ "$PUBLISH_NEEDED" != "true" ]]; then
+              echo "Registry serves expected artifact; existing dist-tags were left unchanged."
+              exit 0
+            fi
 
-          echo "name=$package_name" >> "$GITHUB_OUTPUT"
-          echo "version=$package_version" >> "$GITHUB_OUTPUT"
-          echo "tag=$expected_tag" >> "$GITHUB_OUTPUT"
-          echo "notes=$release_notes" >> "$GITHUB_OUTPUT"
-          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
-
-      - name: Set up npm
-        run: npm install --global "npm@${NPM_VERSION}"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check types
-        run: npm run typecheck
-
-      - name: Lint source
-        run: npm run lint
-
-      - name: Run unit tests
-        run: npm test
-
-      - name: Test release policy
-        run: npm run test:release-policy
-
-      - name: Build package
-        run: npm run build
-
-      - name: Lint package metadata and types
-        run: npm run lint:package
-
-      - name: Audit all dependencies
-        run: npm run audit:dependencies
-
-      - name: Cache Scylla relocatable package
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.ccm/scylla-repository
-          key: scylla-ccm-relocatable-${{ runner.os }}-${{ runner.arch }}-release-2025.2.5
-
-      - name: Run integration tests
-        timeout-minutes: 60
-        run: make test-all
-
-      - name: Upload CCM diagnostics
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: always()
-        with:
-          name: ccm-diagnostics-release-publish
-          path: .ccm-diagnostics/**
-          if-no-files-found: ignore
-          include-hidden-files: true
-
-      - name: Pack release artifact
-        id: pack
-        shell: bash
-        run: |
-          artifact_dir="${RUNNER_TEMP}/alternator-client-package"
-          mkdir -p "$artifact_dir"
-          rm -rf dist
-          npm pack --silent --pack-destination "$artifact_dir"
-
-          ARTIFACT_DIR="$artifact_dir" node --input-type=module <<'JS'
-          import { createHash } from "node:crypto";
-          import { appendFileSync, readFileSync, readdirSync } from "node:fs";
-          import { basename, dirname, resolve } from "node:path";
-
-          const artifactDirectory = resolve(process.env.ARTIFACT_DIR);
-          const filenames = readdirSync(artifactDirectory).filter((name) => name.endsWith(".tgz"));
-          if (filenames.length !== 1) {
-            throw new Error("npm pack did not return exactly one artifact");
-          }
-
-          const [filename] = filenames;
-          if (basename(filename) !== filename) {
-            throw new Error("npm pack returned an unsafe artifact filename");
-          }
-
-          const artifact = resolve(artifactDirectory, filename);
-          if (dirname(artifact) !== artifactDirectory) {
-            throw new Error("npm pack artifact was not created in expected directory");
-          }
-          const integrity = `sha512-${createHash("sha512").update(readFileSync(artifact)).digest("base64")}`;
-
-          appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
-          JS
-
-      - name: Test exact release artifact
-        run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
-
-      - name: Check registry release policy
-        id: registry
-        shell: bash
-        env:
-          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
-          LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
-          PACKAGE_NAME: ${{ steps.package.outputs.name }}
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-        run: node scripts/check-registry-state.mjs
-
-      - name: Publish exact release artifact
-        if: steps.registry.outputs.publish_needed == 'true'
-        shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            unset NODE_AUTH_TOKEN
-          fi
-          npm publish "${{ steps.pack.outputs.artifact }}" \
-            --access public \
-            --tag "${{ steps.package.outputs.dist_tag }}" \
-            --provenance
-
-      - name: Wait for registry and verify integrity
-        shell: bash
-        env:
-          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
-          LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
-          PACKAGE_NAME: ${{ steps.package.outputs.name }}
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-          PUBLISH_NEEDED: ${{ steps.registry.outputs.publish_needed }}
-        run: |
-          for attempt in $(seq 1 12); do
-            remote_integrity=$(npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" dist.integrity \
+            remote_tag=$(npm view "$PACKAGE_NAME" "dist-tags.${DIST_TAG}" \
               --registry "$NPM_REGISTRY" 2>/dev/null || true)
-
-            if [[ "$remote_integrity" == "$LOCAL_INTEGRITY" ]]; then
-              if [[ "$PUBLISH_NEEDED" != "true" ]]; then
-                echo "Registry serves expected artifact; existing dist-tags were left unchanged."
-                exit 0
-              fi
-
-              remote_tag=$(npm view "$PACKAGE_NAME" "dist-tags.${DIST_TAG}" \
-                --registry "$NPM_REGISTRY" 2>/dev/null || true)
-              if [[ "$remote_tag" == "$PACKAGE_VERSION" ]]; then
-                echo "Registry serves expected artifact and dist-tag."
-                exit 0
-              fi
+            if [[ "$remote_tag" == "$PACKAGE_VERSION" ]]; then
+              echo "Registry serves expected artifact and dist-tag."
+              exit 0
             fi
-
-            if [[ -n "$remote_integrity" && "$remote_integrity" != "$LOCAL_INTEGRITY" ]]; then
-              echo "Registry integrity mismatch for ${PACKAGE_NAME}@${PACKAGE_VERSION}."
-              exit 1
-            fi
-
-            echo "Registry not ready (attempt $attempt/12); retrying in 10 seconds."
-            sleep 10
-          done
-
-          echo "Registry did not serve expected artifact state in time."
-          exit 1
-
-      - name: Test package from npm registry
-        run: npm run test:package -- "${{ steps.package.outputs.name }}@${{ steps.package.outputs.version }}"
-
-      - name: Create or reconcile GitHub release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-          RELEASE_NOTES: ${{ steps.package.outputs.notes }}
-          RELEASE_TAG: ${{ steps.package.outputs.tag }}
-        run: |
-          args=(
-            "$RELEASE_TAG"
-            --verify-tag
-            --title "$RELEASE_TAG"
-            --notes-file "$RELEASE_NOTES"
-          )
-          if [[ "$PACKAGE_VERSION" == *-* ]]; then
-            args+=(--prerelease)
           fi
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            args+=(--draft=false)
-            if [[ "$PACKAGE_VERSION" != *-* ]]; then
-              args+=(--prerelease=false)
-            fi
-            gh release edit "${args[@]}"
-          else
-            gh release create "${args[@]}"
+          if [[ -n "$remote_integrity" && "$remote_integrity" != "$LOCAL_INTEGRITY" ]]; then
+            echo "Registry integrity mismatch for ${PACKAGE_NAME}@${PACKAGE_VERSION}."
+            exit 1
           fi
+
+          echo "Registry not ready (attempt $attempt/12); retrying in 10 seconds."
+          sleep 10
+        done
+
+        echo "Registry did not serve expected artifact state in time."
+        exit 1
+    - name: Test package from npm registry
+      run: npm run test:package -- "$PACKAGE_NAME@$PACKAGE_VERSION"
+  finalize:
+    needs:
+    - release
+    - registry
+    if: always() && needs.release.result == 'success' && needs.registry.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_BASE_COMMIT: ${{ github.sha }}
+      GPG_PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+      GPG_PRIMARY_FINGERPRINT: ${{ vars.GPG_PRIMARY_FINGERPRINT }}
+      GPG_SIGNING_FINGERPRINT: ${{ vars.GPG_SIGNING_FINGERPRINT }}
+      RELEASE_RESUME_COMMIT: ${{ needs.release.outputs.checkpoint }}
+    steps:
+    - name: Checkout signed release
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.release.outputs.checkpoint }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure release logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Recheck protected publication checkpoint
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check-publication
+    - name: Publish verified release
+      run: python3 scripts/release/capture.py publish python3 scripts/release/pipeline.py publish-release
+      id: publication
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Record release result
+      if: always()
+      env:
+        RELEASE_PUBLICATION_OUTCOME: ${{ steps.publication.outcome }}
+      run: python3 scripts/release/capture.py summary python3 scripts/release/pipeline.py summary
+    - name: Upload sanitized release logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: release-logs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore

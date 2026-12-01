@@ -1,0 +1,126 @@
+name: Release dry run
+'on':
+  workflow_dispatch:
+    inputs:
+      release-version:
+        description: Version to preview, e.g. v1.1.0; leave empty for the next patch
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: repository-release
+  cancel-in-progress: false
+env:
+  IS_CICD: 1
+  NPM_VERSION: 11.19.1
+  NPM_REGISTRY: https://registry.npmjs.org
+  SCYLLA_CCM_DIAGNOSTICS_DIR: .ccm-diagnostics
+  SCYLLA_VERSION: release:2025.2.5
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_VERSION: ${{ inputs.release-version }}
+    steps:
+    - name: Checkout preview source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure preview logs
+      run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+    - name: Select release version
+      run: python3 scripts/release/capture.py version python3 scripts/release/pipeline.py select-version
+    - name: Validate preview target
+      run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check-preview
+    - name: Test release tooling
+      run: python3 scripts/release/capture.py tool-tests python3 -m unittest discover -s scripts/release -p "test_*.py"
+    - name: Prepare unsigned release preview
+      run: python3 scripts/release/capture.py prepare python3 scripts/release/pipeline.py preview
+    - name: Install Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 24
+        package-manager-cache: false
+        registry-url: https://registry.npmjs.org
+    - name: Set up uv
+      uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc
+    - name: Install npm
+      run: npm install --global "npm@${NPM_VERSION}"
+    - name: Install dependencies
+      run: python3 scripts/release/capture.py install npm ci
+    - name: Build, lint, and test
+      run: python3 scripts/release/capture.py validation npm run verify
+    - name: Set npm release metadata
+      run: |-
+        python3 - <<'PYTHON'
+        import json, os
+        from pathlib import Path
+        p = json.loads(Path('package.json').read_text())
+        v = os.environ['RELEASE_VERSION'][1:]
+        if p['name'] != '@scylladb/alternator-client' or p['version'] != v:
+            raise SystemExit('Signed npm metadata does not match the release')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f"name={p['name']}\nversion={v}\ndist_tag={'next' if '-' in v else 'latest'}\n")
+        PYTHON
+      id: package
+    - name: Pack release artifact
+      id: pack
+      shell: bash
+      run: |
+        artifact_dir="${RUNNER_TEMP}/alternator-client-package"
+        mkdir -p "$artifact_dir"
+        rm -rf dist
+        npm pack --silent --pack-destination "$artifact_dir"
+
+        ARTIFACT_DIR="$artifact_dir" node --input-type=module <<'JS'
+        import { createHash } from "node:crypto";
+        import { appendFileSync, readFileSync, readdirSync } from "node:fs";
+        import { basename, dirname, resolve } from "node:path";
+
+        const artifactDirectory = resolve(process.env.ARTIFACT_DIR);
+        const filenames = readdirSync(artifactDirectory).filter((name) => name.endsWith(".tgz"));
+        if (filenames.length !== 1) {
+          throw new Error("npm pack did not return exactly one artifact");
+        }
+
+        const [filename] = filenames;
+        if (basename(filename) !== filename) {
+          throw new Error("npm pack returned an unsafe artifact filename");
+        }
+
+        const artifact = resolve(artifactDirectory, filename);
+        if (dirname(artifact) !== artifactDirectory) {
+          throw new Error("npm pack artifact was not created in expected directory");
+        }
+        const integrity = `sha512-${createHash("sha512").update(readFileSync(artifact)).digest("base64")}`;
+
+        appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
+        JS
+    - name: Test exact release artifact
+      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+    - name: Check registry release policy
+      id: registry
+      shell: bash
+      env:
+        DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+        LOCAL_INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        PACKAGE_NAME: ${{ steps.package.outputs.name }}
+        PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+      run: node scripts/check-registry-state.mjs
+    - name: Run integration tests
+      run: python3 scripts/release/capture.py integration make test-all
+      timeout-minutes: 60
+    - name: Upload sanitized preview logs
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: preview-logs
+        path: ${{ runner.temp }}/release-logs/
+        if-no-files-found: ignore
