@@ -249,7 +249,11 @@ whitelist is `Host`, `X-Amz-Target`, `Content-Length`, `Accept-Encoding`, and
 
 Use `allowedHeaders` to replace the default whitelist. Use
 `additionalAllowedHeaders` to extend the default (or explicitly supplied)
-whitelist without repeating it:
+whitelist without repeating it. With credentials, `Host`, `Authorization`, and
+every header named by SigV4 `SignedHeaders` are preserved even if the custom
+whitelist omits them. Signed values take precedence over configured `User-Agent`
+and `Accept-Encoding` changes. Without credentials, authentication headers are
+always removed, even if the whitelist includes them:
 
 ```ts
 headerOptimization: {

@@ -138,7 +138,11 @@ export function createAlternatorRequestMiddleware<Input extends object, Output e
     }
 
     if (config.headerOptimization.enabled) {
-      request.headers = whitelistHeaders(request.headers, config.headerOptimization.allowedHeaders);
+      // Host must be present when the signer constructs its canonical request.
+      const allowedHeaders = config.noAuth
+        ? config.headerOptimization.allowedHeaders
+        : [...config.headerOptimization.allowedHeaders, "host"];
+      request.headers = whitelistHeaders(request.headers, allowedHeaders);
     }
 
     return next({
@@ -157,6 +161,13 @@ export function createAlternatorPostSigningMiddleware<Input extends object, Outp
     }
 
     const request = HttpRequest.clone(args.request);
+    const signedHeaders = config.headerOptimization.enabled && !config.noAuth
+      ? headerValue(request.headers, "authorization")?.match(/(?:^|[\s,])SignedHeaders=([^,\s]+)/)?.[1]?.split(";") ?? []
+      : [];
+    const signedHeaderNames = new Set(signedHeaders.map((name) => name.toLowerCase()));
+    const signedValues = Object.fromEntries(
+      Object.entries(request.headers).filter(([name]) => signedHeaderNames.has(name.toLowerCase())),
+    );
 
     if (config.compression.response.enabled) {
       request.headers = applyResponseEncodingHeaders(
@@ -166,8 +177,12 @@ export function createAlternatorPostSigningMiddleware<Input extends object, Outp
     }
 
     if (config.headerOptimization.enabled) {
-      request.headers = whitelistHeaders(request.headers, config.headerOptimization.allowedHeaders);
-    } else if (config.noAuth) {
+      const allowedHeaders = config.noAuth
+        ? config.headerOptimization.allowedHeaders
+        : [...config.headerOptimization.allowedHeaders, "authorization", ...signedHeaders];
+      request.headers = whitelistHeaders(request.headers, allowedHeaders);
+    }
+    if (config.noAuth) {
       request.headers = removeHeaders(request.headers, [
         "authorization",
         "x-amz-content-sha256",
@@ -179,6 +194,10 @@ export function createAlternatorPostSigningMiddleware<Input extends object, Outp
     request.headers = applyUserAgent(request.headers, config.userAgent, {
       removeAwsSdkUserAgent: config.noAuth,
     });
+    if (signedHeaders.length > 0) {
+      // Header normalization must retain the values used to compute the signature.
+      request.headers = { ...removeHeaders(request.headers, signedHeaders), ...signedValues };
+    }
 
     return next({
       ...args,

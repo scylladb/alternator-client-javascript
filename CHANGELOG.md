@@ -8,6 +8,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Header optimization preserves SigV4 signatures with custom allowlists and
+  always removes synthetic authentication when credentials are omitted.
 - Key-route affinity spans racks in the configured datacenter while retaining
   the full explicit fallback chain and ordinary request routing. Equivalent
   discovery operations share refresh-local results, and captured affinity retry
