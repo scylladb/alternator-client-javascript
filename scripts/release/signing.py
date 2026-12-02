@@ -253,6 +253,7 @@ def execute(command, env):
                 raise SigningError(command_operation(command) + " could not start (OS error).") from None
             while True:
                 interrupted.check()
+                reap_orphans(process, children)
                 try:
                     status = process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
@@ -271,6 +272,17 @@ def child_pids(pid):
         return set(map(int, Path(f"/proc/{pid}/task/{pid}/children").read_text().split()))
     except FileNotFoundError:
         return set()
+
+
+def reap_orphans(process, children):
+    # CCM waits for stopped daemon PIDs to disappear before it can continue.
+    # Reap adopted children while the command runs, leaving its exit status to
+    # Popen and preserving processes that predate this supervision context.
+    for pid in (child_pids(os.getpid()) & children()) - {process.pid}:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
 
 
 @contextmanager
