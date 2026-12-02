@@ -70,6 +70,7 @@ def capture(command, env, forms, limit=MAX_STREAM_BYTES):
                 selector.register(getattr(process, name), selectors.EVENT_READ, name)
             while selector.get_map():
                 interrupted.check()
+                signing.reap_orphans(process, children)
                 if process.poll() is not None and drain_deadline is None:
                     # An exited leader may leave descendants holding the pipes.
                     signing.stop_process_group(process, interrupted.signum or signal.SIGTERM,
@@ -91,6 +92,7 @@ def capture(command, env, forms, limit=MAX_STREAM_BYTES):
                     stream.extend(chunk)
             while process.poll() is None:
                 interrupted.check()
+                signing.reap_orphans(process, children)
                 try:
                     process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
