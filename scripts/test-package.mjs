@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import semver from "semver";
-import { t as listTarball } from "tar";
+import { listSync as listTarball } from "tar";
 
 const invocationDirectory = process.cwd();
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -108,13 +108,10 @@ function inspectTarball(tarball) {
   const manifestChunks = [];
   listTarball({
     file: tarball,
-    sync: true,
-    onReadEntry(entry) {
+    onEntry(entry) {
       entries.add(entry.path);
       if (entry.path === "package/package.json") {
-        entry.on("data", (chunk) => {
-          manifestChunks.push(chunk);
-        });
+        manifestChunks.push(Buffer.from(entry.bytes()));
       }
     },
   });

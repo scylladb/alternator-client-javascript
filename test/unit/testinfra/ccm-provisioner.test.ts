@@ -1103,7 +1103,11 @@ async function isLiveProcess(pid: number): Promise<boolean> {
     const closing = contents.lastIndexOf(")");
     return closing < 0 || contents[closing + 2] !== "Z";
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ESRCH")
+    ) {
       return false;
     }
     throw error;

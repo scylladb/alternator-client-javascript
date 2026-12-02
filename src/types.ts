@@ -69,6 +69,10 @@ export type AlternatorRequestCompressor = (
 ) => AlternatorRequestCompressorResult | Promise<AlternatorRequestCompressorResult>;
 
 export interface AlternatorHeaderOptimizationOptions {
+  /**
+   * Replaces the default allowlist. With credentials, signed headers retain their values.
+   * Without credentials, authentication headers are removed.
+   */
   allowedHeaders?: readonly string[];
   additionalAllowedHeaders?: readonly string[];
 }
