@@ -282,6 +282,7 @@ def reap_orphans(process, children):
         try:
             os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
+            # A child can disappear between the process snapshot and waitpid.
             pass
 
 
