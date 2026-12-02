@@ -30,6 +30,10 @@ def secret_forms(env):
     for name in ("RELEASE_GPG_PRIVATE_KEY", "RELEASE_GPG_PASSPHRASE", "GH_TOKEN", "GITHUB_TOKEN", "NODE_AUTH_TOKEN", "NPM_TOKEN"):
         if env.get(name):
             values.append(env[name])
+            if name in ("GH_TOKEN", "GITHUB_TOKEN"):
+                # Git push uses this complete HTTP Basic credential, not just
+                # the token's base64 representation.
+                values.append("x-access-token:" + env[name])
     for name in ("RELEASE_GPG_PRIVATE_KEY_FILE", "RELEASE_GPG_PASSPHRASE_FILE"):
         if env.get(name):
             values.extend([env[name], Path(env[name]).read_text().removesuffix("\n")])

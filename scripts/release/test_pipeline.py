@@ -35,6 +35,66 @@ class PipelineTests(unittest.TestCase):
             with self.assertRaises(signing.SigningError):
                 pipeline.push()
 
+    def test_publication_requires_publisher_account(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(signing, 'run') as run:
+            with self.assertRaisesRegex(signing.SigningError, 'PUBLISHER_GITHUB_TOKEN'):
+                pipeline.require_publisher()
+            run.assert_not_called()
+        with patch.dict(os.environ, GH_TOKEN='fixture-token'):
+            for identity in ({'login': 'github-actions[bot]', 'id': 41898282},
+                             {'login': 'scylladb-publisher', 'id': 123},
+                             {'login': 'another-account', 'id': 338827103}):
+                with patch.object(signing, 'run', return_value=json.dumps(identity)):
+                    with self.assertRaisesRegex(signing.SigningError, 'scylladb-publisher'):
+                        pipeline.require_publisher()
+            with patch.object(signing, 'run', return_value=json.dumps({
+                    'login': 'scylladb-publisher', 'id': 338827103})) as run:
+                pipeline.require_publisher()
+                run.assert_called_once_with(['gh', 'api', 'user'])
+
+    def test_wrong_publisher_cannot_push_or_create_release(self):
+        with patch.dict(os.environ, GH_TOKEN='fixture-token'), \
+                patch.object(pipeline, 'require_release_context'), \
+                patch.object(signing, 'run', return_value=json.dumps({
+                    'login': 'github-actions[bot]', 'id': 41898282})) as run, \
+                patch.object(signing, 'invoke') as invoke, \
+                patch.object(signing, 'verify_release') as verify:
+            for operation in (pipeline.push, pipeline.publish_release):
+                with self.assertRaisesRegex(signing.SigningError, 'scylladb-publisher'):
+                    operation()
+            self.assertEqual(run.call_args_list, [unittest.mock.call(['gh', 'api', 'user'])] * 2)
+            invoke.assert_not_called()
+            verify.assert_not_called()
+
+    def test_atomic_push_preserves_rejection_without_credentials(self):
+        token = 'fixture-secret-token'
+        credential = base64.b64encode(('x-access-token:' + token).encode()).decode()
+        rejection = ('remote: Changes must be made through a pull request.\n'
+                     'remote: 2 of 2 required status checks are expected.\n')
+        result = subprocess.CompletedProcess([], 1, token + '\n', rejection + credential)
+        with patch.dict(os.environ, GH_TOKEN=token, RELEASE_VERSION='v1.2.3'), \
+                patch.object(pipeline, 'require_release_context'), \
+                patch.object(pipeline, 'require_publisher'), \
+                patch.object(pipeline, 'check_publication'), \
+                patch.object(signing, 'verify_release'), \
+                patch.object(signing, 'invoke', return_value=result) as invoke:
+            with self.assertRaises(signing.SigningError) as raised:
+                pipeline.push()
+            message = str(raised.exception)
+            self.assertIn(rejection, message)
+            self.assertNotIn(token, message)
+            self.assertNotIn(credential, message)
+            command = invoke.call_args.args[0]
+            self.assertEqual(command, ['git', 'push', '--atomic', 'origin',
+                                      'HEAD:refs/heads/main', 'refs/tags/v1.2.3'])
+            self.assertNotIn(token, ' '.join(command))
+            env = invoke.call_args.kwargs['env']
+            header_index = int(env['GIT_CONFIG_COUNT']) - 1
+            self.assertEqual(env[f'GIT_CONFIG_VALUE_{header_index}'],
+                             'AUTHORIZATION: basic ' + credential)
+            invoke.return_value = subprocess.CompletedProcess([], 0, '', '')
+            pipeline.push()
+
     def test_metadata_only_changes_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             previous = os.getcwd()

@@ -44,6 +44,22 @@ test('sanitized log stage names are unique within each runner', () => {
   }
 });
 
+test('GitHub publication uses the protected publisher credential with read-only workflow tokens', () => {
+  const {jobs} = load('release.yml');
+  const publicationSteps = [];
+  for (const [name, job] of Object.entries(jobs)) {
+    assert.equal(job.permissions.contents, 'read', name);
+    for (const step of job.steps) {
+      if (JSON.stringify(step).includes('secrets.PUBLISHER_GITHUB_TOKEN')) {
+        assert.equal(job.environment, 'release');
+        assert.equal(step.env.GH_TOKEN, '${{ secrets.PUBLISHER_GITHUB_TOKEN }}');
+        publicationSteps.push(step.name);
+      }
+    }
+  }
+  assert.deepEqual(publicationSteps, ['Push verified release refs', 'Publish verified release']);
+});
+
 test('published checkpoints bypass candidate checks that require unpublished refs', () => {
   const job = load('release.yml').jobs.validation;
   for (const name of ['Prepare unsigned validation candidate', 'Set npm release metadata',
