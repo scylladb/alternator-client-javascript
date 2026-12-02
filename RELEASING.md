@@ -68,11 +68,21 @@ workflow files does not change them:
   no primary secret) and `GPG_PASSPHRASE`. Public-certificate fingerprints must
   exactly match the configured primary and signing fingerprints. Validation fails
   closed if public trust or environment policy is missing or unreadable.
-- Allow the workflow token to push signed release commits directly to `main` and
-  create immutable `v*` tags under existing branch/tag rules. Default Actions
-  permissions remain read-only. Only signing/finalization jobs get contents write;
-  only the dedicated publication job gets npm OIDC access. Never allow force
-  pushes or tag replacement for recovery.
+- Set `PUBLISHER_GITHUB_TOKEN` in the `release` environment to a credential for
+  `scylladb-publisher` with repository contents write and the read access needed
+  to validate the release environment. Grant that account Write access to this
+  repository as well; token permissions do not grant repository membership.
+  Only the atomic push and GitHub release
+  creation steps receive it; each verifies the authenticated account before
+  publication. GPG signing identity alone does not authenticate a GitHub push.
+- Allow only `scylladb-publisher` to bypass the pull request and required check
+  rules for `main`, so CI/CD can push the two verified signed release commits.
+  Keep these requirements for every other actor. Keep force pushes and branch
+  deletion prohibited in a separate rule without a publisher bypass. Allow new
+  immutable `v*` tags while preserving tag update and deletion protections.
+  The built-in workflow token remains read-only in every job; only the dedicated
+  npm publication job gets OIDC access. Never allow force pushes or tag
+  replacement for recovery.
 - Configure npm trusted publishing for `scylladb/alternator-client-javascript`,
   workflow `release.yml`, **environment `release`**, and direct `npm publish`.
   If bootstrapping requires a short-lived granular npm token, store `NPM_TOKEN`
@@ -100,6 +110,11 @@ A matching GitHub release preserves its notes and assets; conflicting metadata
 fails. Never delete or move tags, force-push main, or reuse an npm version. A new
 dispatch cannot resume another run. Runs started before this workflow landed keep
 their old workflow and require separate manual investigation.
+
+The dry run does not exercise publisher authentication or protected-ref writes.
+A successful preview alone cannot establish that those permissions are correct.
+If the atomic push fails, inspect its sanitized error output and the matching
+push in GitHub's repository rule insights for the rejected rules and actor.
 
 Sanitized stage logs upload on failure. Raw private key/passphrase and token
 representations are redacted before output or disk writes. Logs are bounded in

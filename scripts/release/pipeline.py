@@ -7,9 +7,11 @@ from pathlib import Path
 import re
 import sys
 
+import capture
 import signing
 
 REPOSITORY = "scylladb/alternator-client-javascript"
+PUBLISHER = ("scylladb-publisher", 338827103)
 APPROVAL_TEAM = 8797733  # scylladb/drivers, an administrator of this repository.
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -176,7 +178,16 @@ def existing_release(release_version):
     return matches[0]
 
 
+def require_publisher():
+    if not os.environ.get("GH_TOKEN"):
+        raise signing.SigningError("Configure PUBLISHER_GITHUB_TOKEN in the release environment.")
+    identity = json.loads(signing.run(["gh", "api", "user"]))
+    if (identity.get("login"), identity.get("id")) != PUBLISHER:
+        raise signing.SigningError("Publication must authenticate as scylladb-publisher.")
+
+
 def publish_release():
+    require_publisher()
     release_version = version()
     signing.verify_release(release_version)
     verify_remote_tags(release_version)
@@ -309,11 +320,10 @@ def prepare():
 
 def push():
     require_release_context()
+    require_publisher()
     check_publication()
     signing.verify_release(version())
-    token = os.environ.get("GH_TOKEN", "")
-    if not token:
-        raise signing.SigningError("Publication requires a GitHub token.")
+    token = os.environ["GH_TOKEN"]
     import base64
     credential = base64.b64encode(("x-access-token:" + token).encode()).decode()
     env = signing.build_environment()
@@ -322,7 +332,15 @@ def push():
     env[f"GIT_CONFIG_KEY_{count}"] = "http.https://github.com/.extraheader"
     env[f"GIT_CONFIG_VALUE_{count}"] = "AUTHORIZATION: basic " + credential
     env["GIT_CONFIG_COUNT"] = str(count + 1)
-    signing.run(["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + version()], env=env)
+    result = signing.invoke(
+        ["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + version()],
+        env=env, capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        # Preserve GitHub's rejection, but redact before logging or truncating it.
+        details = capture.sanitize((result.stdout + result.stderr).encode(),
+                                   capture.secret_forms(env)).decode(errors="replace")
+        raise signing.SigningError(
+            f"Git push failed (exit status {result.returncode}).\n{details[:8192]}")
 
 
 def main():

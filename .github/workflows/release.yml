@@ -144,7 +144,7 @@ jobs:
     timeout-minutes: 90
     environment: release
     permissions:
-      contents: write
+      contents: read
       actions: read
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -204,7 +204,7 @@ jobs:
           fi
         '
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.PUBLISHER_GITHUB_TOKEN }}
     - name: Export signed release checkpoint
       id: checkpoint
       run: |
@@ -471,7 +471,7 @@ jobs:
     timeout-minutes: 15
     environment: release
     permissions:
-      contents: write
+      contents: read
       actions: read
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -498,7 +498,7 @@ jobs:
       run: python3 scripts/release/capture.py publish python3 scripts/release/pipeline.py publish-release
       id: publication
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.PUBLISHER_GITHUB_TOKEN }}
     - name: Record release result
       if: always()
       env:
