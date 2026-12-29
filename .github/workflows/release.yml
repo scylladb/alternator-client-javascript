@@ -115,7 +115,9 @@ jobs:
         JS
       if: env.RELEASE_RESUME_COMMIT == ''
     - name: Test exact release artifact
-      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+      env:
+        PACKAGE_ARTIFACT: ${{ steps.pack.outputs.artifact }}
+      run: npm run test:package -- "$PACKAGE_ARTIFACT"
       if: env.RELEASE_RESUME_COMMIT == ''
     - name: Check registry release policy
       id: registry
@@ -312,7 +314,9 @@ jobs:
         appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
         JS
     - name: Test exact release artifact
-      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+      env:
+        PACKAGE_ARTIFACT: ${{ steps.pack.outputs.artifact }}
+      run: npm run test:package -- "$PACKAGE_ARTIFACT"
     - name: Check registry release policy
       id: registry
       shell: bash
