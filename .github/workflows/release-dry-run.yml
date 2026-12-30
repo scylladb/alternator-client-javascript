@@ -28,7 +28,7 @@ jobs:
       RELEASE_VERSION: ${{ inputs.release-version }}
     steps:
     - name: Checkout preview source
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.sha }}
         fetch-depth: 0
@@ -44,13 +44,13 @@ jobs:
     - name: Prepare unsigned release preview
       run: python3 scripts/release/capture.py prepare python3 scripts/release/pipeline.py preview
     - name: Install Node.js
-      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
         node-version: 24
         package-manager-cache: false
         registry-url: https://registry.npmjs.org
     - name: Set up uv
-      uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc
+      uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
     - name: Install npm
       run: npm install --global "npm@${NPM_VERSION}"
     - name: Install dependencies
@@ -104,7 +104,9 @@ jobs:
         appendFileSync(process.env.GITHUB_OUTPUT, `artifact=${artifact}\nintegrity=${integrity}\n`);
         JS
     - name: Test exact release artifact
-      run: npm run test:package -- "${{ steps.pack.outputs.artifact }}"
+      env:
+        PACKAGE_ARTIFACT: ${{ steps.pack.outputs.artifact }}
+      run: npm run test:package -- "$PACKAGE_ARTIFACT"
     - name: Check registry release policy
       id: registry
       shell: bash
@@ -119,7 +121,7 @@ jobs:
       timeout-minutes: 60
     - name: Upload sanitized preview logs
       if: always()
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: preview-logs
         path: ${{ runner.temp }}/release-logs/
